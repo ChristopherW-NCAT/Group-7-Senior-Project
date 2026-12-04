@@ -32,10 +32,21 @@ struct Detection {
 // Summary of a 32FC1 metric depth image projected into 3D world height (Z)
 struct DepthScanResult {
     bool valid = false;
-    double left_min_m = 99.0;
-    double center_min_m = 99.0;
-    double right_min_m = 99.0;
+    // Upper-body / full-height obstacles (z > 0.95m: people, full walls, vehicles)
+    double left_upper_m = 99.0;
+    double center_upper_m = 99.0;
+    double right_upper_m = 99.0;
+    // Overhead / low-ceiling / low-branch hazards (1.45m..1.98m)
     double overhead_min_m = 99.0;
+    // Lower-body knee/thigh barriers (0.38m..0.95m with open air above: low walls, trash cans, bollards)
+    double lower_barrier_left_m = 99.0;
+    double lower_barrier_right_m = 99.0;
+    // True upward steps/stairs (0.08m..0.38m with open air above)
+    bool step_up_left = false;
+    bool step_up_right = false;
+    double step_up_left_dist_m = 99.0;
+    double step_up_right_dist_m = 99.0;
+    // Downward curb / stair drop-offs (z <= -0.10m)
     bool curb_drop_left = false;
     bool curb_drop_right = false;
     double curb_left_dist_m = 99.0;
@@ -48,8 +59,8 @@ struct HapticCommand {
     int front_right = 0;
     int lower_left = 0;
     int lower_right = 0;
-    int pulse_hz = 0;       // 0 = off, 2 = warning, 5 = caution, -1 = continuous
-    int lower_mode = 0;     // 0 = off, 1 = low hum (35%), 2 = caution pulse (70%), 3 = immediate (100%)
+    int pulse_hz = 0;       // Upper shoulders: 0=off, 2=warning, 5=caution, -1=continuous
+    int lower_mode = 0;     // Lower hips: 0=off, 1=curb hum, 2=curb 5Hz, 3=curb cont, 4=step-up, 5=low barrier
     double distance_m = 99.0;
     int primary_x = -1;
     int primary_y = -1;
@@ -70,7 +81,7 @@ public:
                     double min_confidence = 45.0,
                     int speech_cooldown_sec = 4,
                     double camera_height_m = 1.40,
-                    double camera_pitch_rad = 0.349066,
+                    double camera_pitch_rad = 0.436332,
                     double camera_vfov_rad = 1.2217)
         : frame_width_(frame_width),
           frame_height_(frame_height),
@@ -80,7 +91,6 @@ public:
           camera_pitch_rad_(camera_pitch_rad),
           camera_vfov_rad_(camera_vfov_rad) {}
 
-    // Parses "label|x|y|w|h|confidence" or "label|x|y|w|h|confidence|depth_m"
     bool parseSingleDetection(const std::string& raw_msg, Detection& out_detection) const {
         std::stringstream ss(raw_msg);
         std::string token;
@@ -108,7 +118,6 @@ public:
         }
     }
 
-    // Parses a semicolon-delimited batch of detections from a single frame
     std::vector<Detection> parseDetectionBatch(const std::string& raw_batch) const {
         std::vector<Detection> results;
         std::stringstream ss(raw_batch);
@@ -126,7 +135,6 @@ public:
         return results;
     }
 
-    // Maps bounding box center X to Left, Center, or Right zone
     std::string classifyHorizontalZone(const Detection& det) const {
         int obj_center_x = det.origin_x + (det.width / 2);
 
@@ -138,7 +146,6 @@ public:
         return "Right Zone";
     }
 
-    // Estimates distance (meters) using metric depth when present, else bounding-box height
     double estimateDetectionDistance(const Detection& det) const {
         if (det.metric_depth_m >= 0.3 && det.metric_depth_m <= 8.0) {
             return det.metric_depth_m;
@@ -148,7 +155,6 @@ public:
         return std::clamp(1.25 / height_ratio, 0.5, 5.0);
     }
 
-    // Samples robust median depth inside a bounding box from a 32FC1 depth frame
     double sampleBoxDepth(const float* depth_data, int width, int height,
                           const Detection& det) const {
         if (!depth_data || width <= 0 || height <= 0) {
@@ -177,7 +183,7 @@ public:
         return static_cast<double>(samples[samples.size() / 2]);
     }
 
-    // Projects 32FC1 depth pixels into 3D world height (Z) to detect obstacles, overhead hazards, and curb drop-offs
+    // Column-aware 3D depth scan: separates full walls/people (shoulders) from steps, low walls, and curbs (hips)
     DepthScanResult analyzeDepthFrame(const float* depth_data, int width, int height) const {
         DepthScanResult scan;
         if (!depth_data || width <= 0 || height <= 0) {
@@ -192,50 +198,86 @@ public:
         const int third = width / 3;
         const int half = width / 2;
 
-        std::vector<double> left_obs, center_obs, right_obs, overhead_obs;
-        std::vector<double> curb_left_dists, curb_right_dists;
+        std::vector<double> left_upper, center_upper, right_upper, overhead_obs;
+        std::vector<double> low_bar_left, low_bar_right;
+        std::vector<double> step_left, step_right;
+        std::vector<double> curb_left, curb_right;
 
-        for (int y = 0; y < height; y += 4) {
-            double y_norm = (static_cast<double>(y) - cy) / fy;
-            for (int x = 0; x < width; x += 4) {
+        // Process column-by-column so we know if open air sits above a low step/wall
+        for (int x = 0; x < width; x += 4) {
+            double col_upper_min = 99.0;    // Closest solid surface above 0.95m in this column
+            double col_mid_min = 99.0;      // Closest solid surface in 0.38m..0.95m (knee/thigh barrier)
+            double col_step_min = 99.0;     // Closest surface in 0.08m..0.38m (step tread)
+
+            for (int y = 0; y < height; y += 4) {
                 float d = depth_data[y * width + x];
-                if (!std::isfinite(d) || d < 0.35f || d > 5.0f) {
+                if (!std::isfinite(d) || d < 0.35f || d > 4.5f) {
                     continue;
                 }
 
+                double y_norm = (static_cast<double>(y) - cy) / fy;
                 double y_cam = static_cast<double>(d) * y_norm;
                 double z_world = camera_height_m_ - (static_cast<double>(d) * sin_p + y_cam * cos_p);
                 double x_fwd = static_cast<double>(d) * cos_p - y_cam * sin_p;
 
-                if (x_fwd < 0.4 || x_fwd > 4.2) {
+                if (x_fwd < 0.4 || x_fwd > 4.0) {
                     continue;
                 }
 
-                // 1. Curb / stair drop-off (ground below -10 cm)
+                // Downward curb / stair drop-off (z <= -0.10m)
                 if (z_world <= -0.10 && z_world >= -0.80) {
                     if (x < half) {
-                        curb_left_dists.push_back(x_fwd);
+                        curb_left.push_back(x_fwd);
                     } else {
-                        curb_right_dists.push_back(x_fwd);
+                        curb_right.push_back(x_fwd);
                     }
                     continue;
                 }
 
-                // 2. Overhead / low-ceiling / low-branch hazard (1.45m to 1.98m head height)
-                if (z_world >= 1.45 && z_world <= 1.98 && x_fwd <= 3.2 &&
+                // Overhead / low-ceiling / low-branch hazard (1.45m..1.98m, <= 2.4m)
+                if (z_world >= 1.45 && z_world <= 1.98 && x_fwd <= 2.4 &&
                     x >= width / 6 && x <= (5 * width) / 6) {
                     overhead_obs.push_back(x_fwd);
                 }
 
-                // 3. Path-level physical obstacles (0.15m to 1.55m: cars, trash cans, people, poles, walls)
-                if (z_world >= 0.15 && z_world <= 1.55) {
-                    if (x < third) {
-                        left_obs.push_back(x_fwd);
-                    } else if (x < 2 * third) {
-                        center_obs.push_back(x_fwd);
-                    } else {
-                        right_obs.push_back(x_fwd);
-                    }
+                // Track per-column closest surface in each vertical band
+                if (z_world > 0.95 && z_world <= 1.98) {
+                    col_upper_min = std::min(col_upper_min, x_fwd);
+                } else if (z_world > 0.38 && z_world <= 0.95) {
+                    col_mid_min = std::min(col_mid_min, x_fwd);
+                } else if (z_world >= 0.08 && z_world <= 0.38) {
+                    col_step_min = std::min(col_step_min, x_fwd);
+                }
+            }
+
+            // 1. Upper-body / full-height obstacle (shoulders)
+            if (col_upper_min <= 2.5) {
+                if (x < third) {
+                    left_upper.push_back(col_upper_min);
+                } else if (x < 2 * third) {
+                    center_upper.push_back(col_upper_min);
+                } else {
+                    right_upper.push_back(col_upper_min);
+                }
+            }
+
+            // 2. Knee/thigh low barrier (0.38..0.95m) ONLY if not part of a full-height wall/person at same depth
+            if (col_mid_min <= 2.0 && (col_upper_min > col_mid_min + 0.45)) {
+                if (x < half) {
+                    low_bar_left.push_back(col_mid_min);
+                } else {
+                    low_bar_right.push_back(col_mid_min);
+                }
+            }
+
+            // 3. True step-up / stair (0.08..0.38m) ONLY if open air above (> 0.35m deeper above 0.40m)
+            if (col_step_min <= 1.65 &&
+                (col_upper_min > col_step_min + 0.35) &&
+                (col_mid_min > col_step_min + 0.35)) {
+                if (x < half) {
+                    step_left.push_back(col_step_min);
+                } else {
+                    step_right.push_back(col_step_min);
                 }
             }
         }
@@ -244,25 +286,32 @@ public:
             if (vals.size() < min_pts) {
                 return 99.0;
             }
-            size_t idx = std::min(vals.size() - 1, static_cast<size_t>(0.10 * vals.size()));
+            size_t idx = std::min(vals.size() - 1, static_cast<size_t>(0.15 * vals.size()));
             std::nth_element(vals.begin(), vals.begin() + idx, vals.end());
             return vals[idx];
         };
 
-        scan.left_min_m = robustNear(left_obs, 12);
-        scan.center_min_m = robustNear(center_obs, 12);
-        scan.right_min_m = robustNear(right_obs, 12);
-        scan.overhead_min_m = robustNear(overhead_obs, 10);
+        scan.left_upper_m = robustNear(left_upper, 5);
+        scan.center_upper_m = robustNear(center_upper, 5);
+        scan.right_upper_m = robustNear(right_upper, 5);
+        scan.overhead_min_m = robustNear(overhead_obs, 8);
 
-        scan.curb_left_dist_m = robustNear(curb_left_dists, 18);
-        scan.curb_right_dist_m = robustNear(curb_right_dists, 18);
-        scan.curb_drop_left = (scan.curb_left_dist_m <= 4.0);
-        scan.curb_drop_right = (scan.curb_right_dist_m <= 4.0);
+        scan.lower_barrier_left_m = robustNear(low_bar_left, 5);
+        scan.lower_barrier_right_m = robustNear(low_bar_right, 5);
+
+        scan.step_up_left_dist_m = robustNear(step_left, 5);
+        scan.step_up_right_dist_m = robustNear(step_right, 5);
+        scan.step_up_left = (scan.step_up_left_dist_m <= 1.65);
+        scan.step_up_right = (scan.step_up_right_dist_m <= 1.65);
+
+        scan.curb_left_dist_m = robustNear(curb_left, 18);
+        scan.curb_right_dist_m = robustNear(curb_right, 18);
+        scan.curb_drop_left = (scan.curb_left_dist_m <= 1.65);
+        scan.curb_drop_right = (scan.curb_right_dist_m <= 1.65);
 
         return scan;
     }
 
-    // Selects the single object posing the highest collision risk (closest + Center Zone weighted)
     bool selectHighestRiskDetection(const std::vector<Detection>& detections,
                                     Detection& out_best,
                                     double& out_distance_m) const {
@@ -288,18 +337,18 @@ public:
         return found;
     }
 
-    // Maps metric distance (0.5m-4.0m) to SRS 3-tier PWM intensity and pulse frequency
+    // Tightened non-annoying distance tiers: silent beyond 2.2m so user isn't harassed from afar
     void mapDistanceToPwm(double dist_m, int& out_pwm, int& out_hz,
                           std::string& out_tier) const {
-        if (dist_m < 1.2) {
+        if (dist_m < 1.0) {
             out_pwm = 100;
             out_hz = -1;
             out_tier = "IMMEDIATE";
-        } else if (dist_m <= 2.5) {
+        } else if (dist_m <= 1.6) {
             out_pwm = 70;
             out_hz = 5;
             out_tier = "CAUTION";
-        } else if (dist_m <= 4.0) {
+        } else if (dist_m <= 2.2) {
             out_pwm = 40;
             out_hz = 2;
             out_tier = "WARNING";
@@ -310,31 +359,34 @@ public:
         }
     }
 
-    // Fuses highest-risk detected object, raw depth obstacles, overhead hazards, and curb drop-offs
+    // Fuses anatomical upper-body (shoulders) and lower-body (hips) hazards independently
     HapticCommand computeFusedHapticCommand(const std::vector<Detection>& detections,
                                             const DepthScanResult& depth_scan) const {
         HapticCommand cmd;
 
-        // 1. Evaluate highest-risk semantic/contour detection from motion_tracker.py
+        // 1. Track highest-risk semantic object (only fires shoulders if within 2.2m)
         Detection best_det;
         double best_dist = 99.0;
         bool has_obj = selectHighestRiskDetection(detections, best_det, best_dist);
 
-        if (has_obj && best_dist <= 4.0) {
+        if (has_obj) {
+            cmd.primary_x = best_det.origin_x;
+            cmd.primary_y = best_det.origin_y;
+            cmd.primary_w = best_det.width;
+            cmd.primary_h = best_det.height;
+        }
+
+        if (has_obj && best_dist <= 2.2 && best_det.label != "obstacle") {
             int pwm = 0, hz = 0;
             std::string tier;
             mapDistanceToPwm(best_dist, pwm, hz, tier);
 
             cmd.primary_label = best_det.label;
-            cmd.primary_x = best_det.origin_x;
-            cmd.primary_y = best_det.origin_y;
-            cmd.primary_w = best_det.width;
-            cmd.primary_h = best_det.height;
             cmd.zone_name = classifyHorizontalZone(best_det);
             cmd.distance_m = best_dist;
             cmd.proximity = tier;
             cmd.pulse_hz = hz;
-            cmd.hazard_type = (best_det.label == "obstacle") ? "DEPTH_OBSTACLE" : "OBJECT";
+            cmd.hazard_type = "OBJECT";
 
             if (cmd.zone_name == "Left Zone") {
                 cmd.front_left = pwm;
@@ -349,22 +401,22 @@ public:
             }
         }
 
-        // 2. Raw 3D depth fallback for any obstacle missed by contour/semantic detection
         if (depth_scan.valid) {
+            // 2. Upper-body / full-height depth obstacles (<= 2.2m) -> Shoulders ONLY (FL / FR)
             struct SectorDepth {
                 std::string zone;
                 double dist;
             };
             std::vector<SectorDepth> sectors = {
-                {"Left Zone", depth_scan.left_min_m},
-                {"Center Zone", depth_scan.center_min_m},
-                {"Right Zone", depth_scan.right_min_m}
+                {"Left Zone", depth_scan.left_upper_m},
+                {"Center Zone", depth_scan.center_upper_m},
+                {"Right Zone", depth_scan.right_upper_m}
             };
 
             double best_depth_risk = -1.0;
             SectorDepth closest_sector{"Clear", 99.0};
             for (const auto& s : sectors) {
-                if (s.dist <= 4.0) {
+                if (s.dist <= 2.2) {
                     double w = (s.zone == "Center Zone") ? 1.45 : 1.0;
                     double r = w / std::max(0.3, s.dist);
                     if (r > best_depth_risk) {
@@ -374,7 +426,7 @@ public:
                 }
             }
 
-            if (closest_sector.dist + 0.15 < cmd.distance_m && closest_sector.dist <= 4.0) {
+            if (closest_sector.dist <= 2.2 && closest_sector.dist + 0.15 < cmd.distance_m) {
                 int pwm = 0, hz = 0;
                 std::string tier;
                 mapDistanceToPwm(closest_sector.dist, pwm, hz, tier);
@@ -399,14 +451,14 @@ public:
                 }
             }
 
-            // 3. Overhead / low-ceiling / low-branch hazard (< 3.0m)
-            if (depth_scan.overhead_min_m <= 3.0) {
-                int pwm = (depth_scan.overhead_min_m < 1.5) ? 100 : 70;
-                int hz = (depth_scan.overhead_min_m < 1.5) ? -1 : 5;
+            // 3. Overhead / low-ceiling / low-branch hazard (<= 2.2m) -> Bilateral Shoulders ONLY
+            if (depth_scan.overhead_min_m <= 2.2) {
+                int pwm = (depth_scan.overhead_min_m < 1.3) ? 100 : 70;
+                int hz = (depth_scan.overhead_min_m < 1.3) ? -1 : 5;
                 cmd.front_left = std::max(cmd.front_left, pwm);
                 cmd.front_right = std::max(cmd.front_right, pwm);
 
-                if (depth_scan.overhead_min_m <= cmd.distance_m + 0.25) {
+                if (depth_scan.overhead_min_m <= cmd.distance_m + 0.20) {
                     cmd.primary_label = "overhead hazard";
                     cmd.hazard_type = "OVERHEAD";
                     cmd.zone_name = "Overhead";
@@ -417,17 +469,17 @@ public:
                 }
             }
 
-            // 4. Curb / stair drop-off warning -> Lower hip motors (slight 35% hum -> 70% -> 100%)
+            // 4. Downward curb drop-off -> Lower Hips ONLY (35% slight hum -> 70% -> 100%)
             auto curbPwm = [](double dist_m, int& mode_out) -> int {
-                if (dist_m < 0.75) {
+                if (dist_m < 0.65) {
                     mode_out = std::max(mode_out, 3);
                     return 100;
-                } else if (dist_m < 1.05) {
+                } else if (dist_m < 0.85) {
                     mode_out = std::max(mode_out, 2);
                     return 70;
-                } else if (dist_m <= 4.0) {
+                } else if (dist_m <= 1.65) {
                     mode_out = std::max(mode_out, 1);
-                    return 35;  // Slight lower-hip hum for curb awareness
+                    return 35;
                 }
                 return 0;
             };
@@ -439,13 +491,65 @@ public:
                 cmd.lower_right = curbPwm(depth_scan.curb_right_dist_m, cmd.lower_mode);
             }
 
+            // 5. Knee/thigh low barriers (half-walls, brick garden walls, trash cans <= 1.8m) -> Hips ONLY
+            auto lowBarrierPwm = [](double dist_m) -> int {
+                if (dist_m < 1.0) return 100;
+                if (dist_m <= 1.8) return 70;
+                return 0;
+            };
+            if (depth_scan.lower_barrier_left_m <= 1.8) {
+                cmd.lower_left = std::max(cmd.lower_left, lowBarrierPwm(depth_scan.lower_barrier_left_m));
+                cmd.lower_mode = 5;
+            }
+            if (depth_scan.lower_barrier_right_m <= 1.8) {
+                cmd.lower_right = std::max(cmd.lower_right, lowBarrierPwm(depth_scan.lower_barrier_right_m));
+                cmd.lower_mode = 5;
+            }
+            double min_low_bar = std::min(depth_scan.lower_barrier_left_m, depth_scan.lower_barrier_right_m);
+            if (min_low_bar <= 1.8 && cmd.hazard_type == "CLEAR") {
+                cmd.primary_label = "low barrier";
+                cmd.hazard_type = "LOW_BARRIER";
+                cmd.distance_m = min_low_bar;
+                cmd.proximity = (min_low_bar < 1.0) ? "IMMEDIATE" : "CAUTION";
+                cmd.zone_name = (depth_scan.lower_barrier_left_m < depth_scan.lower_barrier_right_m)
+                              ? "Left" : "Right";
+                cmd.navigation_hint = (cmd.zone_name == "Left")
+                                    ? "Low wall/barrier on left, veer right"
+                                    : "Low wall/barrier on right, veer left";
+            }
+
+            // 6. True upward step-up / stairs (<= 1.65m with open air above) -> Hips ONLY
+            if (depth_scan.step_up_left) {
+                int spwm = (depth_scan.step_up_left_dist_m < 1.1) ? 80 : 45;
+                cmd.lower_left = std::max(cmd.lower_left, spwm);
+                if (cmd.lower_mode == 0 || cmd.lower_mode == 1) cmd.lower_mode = 4;
+            }
+            if (depth_scan.step_up_right) {
+                int spwm = (depth_scan.step_up_right_dist_m < 1.1) ? 80 : 45;
+                cmd.lower_right = std::max(cmd.lower_right, spwm);
+                if (cmd.lower_mode == 0 || cmd.lower_mode == 1) cmd.lower_mode = 4;
+            }
+            if (depth_scan.step_up_left || depth_scan.step_up_right) {
+                double min_step = std::min(depth_scan.step_up_left_dist_m, depth_scan.step_up_right_dist_m);
+                if (cmd.hazard_type == "CLEAR" || min_step < 1.1) {
+                    cmd.primary_label = "step up / stairs";
+                    cmd.hazard_type = "STEP_UP";
+                    cmd.distance_m = min_step;
+                    cmd.proximity = (min_step < 1.1) ? "CAUTION" : "HUM";
+                    cmd.zone_name = (depth_scan.step_up_left && depth_scan.step_up_right) ? "Ahead"
+                                  : (depth_scan.step_up_left ? "Left" : "Right");
+                    cmd.navigation_hint = "Step up / stairs ahead, lift foot";
+                }
+            }
+
+            // Promote close curb drop-off to main banner if imminent (< 0.90m) or path clear
             if (depth_scan.curb_drop_left || depth_scan.curb_drop_right) {
                 double min_curb = std::min(depth_scan.curb_left_dist_m, depth_scan.curb_right_dist_m);
                 if (cmd.hazard_type == "CLEAR" || min_curb < 0.90) {
                     cmd.primary_label = "curb drop-off";
                     cmd.hazard_type = "CURB_DROP";
                     cmd.distance_m = min_curb;
-                    cmd.proximity = (min_curb < 1.2) ? "IMMEDIATE" : (min_curb <= 2.0 ? "CAUTION" : "HUM");
+                    cmd.proximity = (min_curb < 0.75) ? "IMMEDIATE" : (min_curb < 1.05 ? "CAUTION" : "HUM");
                     if (depth_scan.curb_drop_left && depth_scan.curb_drop_right) {
                         cmd.zone_name = "Ahead";
                         cmd.navigation_hint = "Curb drop-off ahead";
@@ -463,7 +567,6 @@ public:
         return cmd;
     }
 
-    // Generates a cooldown-gated spoken alert for the highest-risk hazard
     std::string buildSpeechAnnouncement(const HapticCommand& cmd, bool& out_should_speak) {
         out_should_speak = false;
         if (cmd.hazard_type == "CLEAR") {
@@ -494,7 +597,6 @@ public:
         return speech.str();
     }
 
-    // Formats structured haptic payload for ROS 2 / HUD parsing
     std::string serializeHapticMessage(const HapticCommand& cmd) const {
         std::ostringstream ss;
         ss << "FL:" << cmd.front_left
@@ -514,7 +616,6 @@ public:
         return ss.str();
     }
 
-    // Formats a visual terminal simulation of the 4 buzzing vest motors
     std::string formatBuzzSimulation(const HapticCommand& cmd) const {
         auto bar = [](int pwm) {
             int filled = (pwm + 10) / 20;
@@ -526,8 +627,10 @@ public:
                                : (cmd.pulse_hz > 0) ? (std::to_string(cmd.pulse_hz) + "Hz")
                                                     : "IDLE";
         std::string lower_str = (cmd.lower_mode == 1) ? "LOW HUM"
-                              : (cmd.lower_mode == 2) ? "5Hz"
-                              : (cmd.lower_mode == 3) ? "CONT" : "IDLE";
+                              : (cmd.lower_mode == 2) ? "5Hz CURB"
+                              : (cmd.lower_mode == 3) ? "CONT CURB"
+                              : (cmd.lower_mode == 4) ? "STEP UP"
+                              : (cmd.lower_mode == 5) ? "LOW BARRIER" : "IDLE";
         std::ostringstream out;
         out << "VEST BUZZ (SHLDR:" << upper_mode << " HIP:" << lower_str << ") | "
             << "FL " << bar(cmd.front_left) << "  "
@@ -554,15 +657,15 @@ class NeuroLensRosNode : public rclcpp::Node {
 public:
     NeuroLensRosNode() : Node("neurolens_bridge_node"), bridge_(640, 640, 45.0, 4) {
         image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-            "/camera/image_raw", 10,
+            "/camera/image_raw", 1,
             std::bind(&NeuroLensRosNode::onCameraFrame, this, std::placeholders::_1));
 
         depth_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-            "/camera/depth/image_raw", 10,
+            "/camera/depth/image_raw", 1,
             std::bind(&NeuroLensRosNode::onDepthFrame, this, std::placeholders::_1));
 
         detection_sub_ = this->create_subscription<std_msgs::msg::String>(
-            "/neurolens/detections", 10,
+            "/neurolens/detections", 1,
             std::bind(&NeuroLensRosNode::onDetectionsReceived, this, std::placeholders::_1));
 
         haptic_pub_ = this->create_publisher<std_msgs::msg::String>("/neurolens/haptics", 10);
@@ -573,7 +676,7 @@ public:
             std::chrono::milliseconds(500),
             std::bind(&NeuroLensRosNode::onWatchdogTick, this));
 
-        RCLCPP_INFO(this->get_logger(), "NeuroLens C++ bridge node started (3D depth + multi-object).");
+        RCLCPP_INFO(this->get_logger(), "NeuroLens C++ bridge node started (anatomical upper/lower separation).");
     }
 
 private:

@@ -34,7 +34,7 @@ class MotionTrackerNode(Node):
 
         # Camera extrinsics matching simulation/worlds/demo_world.sdf
         self.cam_height_m = 1.40
-        self.cam_pitch_rad = 0.349066
+        self.cam_pitch_rad = 0.436332
         self.cam_vfov_rad = 1.2217
         self.latest_depth = None
 
@@ -45,10 +45,10 @@ class MotionTrackerNode(Node):
         }
 
         self.image_sub = self.create_subscription(
-            Image, '/camera/image_raw', self.on_image, 10
+            Image, '/camera/image_raw', self.on_image, 1
         )
         self.depth_sub = self.create_subscription(
-            Image, '/camera/depth/image_raw', self.on_depth, 10
+            Image, '/camera/depth/image_raw', self.on_depth, 1
         )
         self.haptic_sub = self.create_subscription(
             String, '/neurolens/haptics', self.on_haptics, 10
@@ -102,21 +102,27 @@ class MotionTrackerNode(Node):
         h, w = depth.shape
         valid = np.isfinite(depth) & (depth >= 0.35) & (depth <= 4.5)
 
+        safe_depth = np.where(valid, depth, 0.0)
         fy = (h * 0.5) / math.tan(self.cam_vfov_rad * 0.5)
         ys = (np.arange(h, dtype=np.float32) - (h * 0.5)) / fy
-        y_cam = depth * ys[:, None]
+        y_cam = safe_depth * ys[:, None]
         sin_p = math.sin(self.cam_pitch_rad)
         cos_p = math.cos(self.cam_pitch_rad)
 
-        z_world = self.cam_height_m - (depth * sin_p + y_cam * cos_p)
-        x_fwd = depth * cos_p - y_cam * sin_p
+        z_world = self.cam_height_m - (safe_depth * sin_p + y_cam * cos_p)
+        x_fwd = safe_depth * cos_p - y_cam * sin_p
         in_range = valid & (x_fwd >= 0.4) & (x_fwd <= 4.2)
 
-        # Highlight curb drop-off pixels (z_world <= -0.10m) with a subtle purple/blue floor overlay
-        curb_mask = in_range & (z_world <= -0.10) & (z_world >= -0.80)
-        if np.count_nonzero(curb_mask) > 120:
+        # Highlight downward curb drop-offs (purple) and close upward steps/stairs <= 1.8m (cyan)
+        curb_mask = valid & (x_fwd >= 0.4) & (x_fwd <= 1.65) & (z_world <= -0.10) & (z_world >= -0.80)
+        upper_mask = valid & (z_world > 0.45) & (z_world <= 1.98)
+        col_upper_min = np.min(np.where(upper_mask, x_fwd, 99.0), axis=0)
+        step_mask = (valid & (x_fwd >= 0.4) & (x_fwd <= 1.65) & (z_world >= 0.08) & (z_world <= 0.38) &
+                     (col_upper_min[None, :] > x_fwd + 0.35))
+        if np.count_nonzero(curb_mask) > 120 or np.count_nonzero(step_mask) > 120:
             overlay = frame_bgr.copy()
             overlay[curb_mask] = (210, 90, 140)
+            overlay[step_mask] = (230, 210, 40)
             cv2.addWeighted(overlay, 0.35, frame_bgr, 0.65, 0, frame_bgr)
 
         # Segment solid physical obstacles (0.15m <= z_world <= 1.75m) into bounding boxes
@@ -201,7 +207,9 @@ class MotionTrackerNode(Node):
             cv2.rectangle(frame_bgr, (x0, panel_top + 36), (x0 + bar_w, panel_top + 60), (60, 65, 75), -1)
             fill_w = int(bar_w * (pwm / 100.0))
             if fill_w > 0 and is_on:
-                if is_lower and lmode == 1:
+                if is_lower and lmode == 4:
+                    bar_color = (230, 210, 40)  # Cyan for upward step/stairs
+                elif is_lower and lmode == 1:
                     bar_color = (210, 100, 180)  # Gentle purple hum for curb awareness
                 elif pwm >= 90:
                     bar_color = (30, 40, 235)
@@ -212,7 +220,7 @@ class MotionTrackerNode(Node):
                 cv2.rectangle(frame_bgr, (x0, panel_top + 36), (x0 + fill_w, panel_top + 60), bar_color, -1)
 
         shldr_str = 'CONT' if hz == -1 else (f'{hz}Hz PULSE' if hz > 0 else 'IDLE')
-        hip_str = 'LOW HUM (CURB)' if lmode == 1 else ('5Hz CURB' if lmode == 2 else ('CONT CURB' if lmode == 3 else 'IDLE'))
+        hip_str = 'LOW HUM (CURB)' if lmode == 1 else ('5Hz CURB' if lmode == 2 else ('CONT CURB' if lmode == 3 else ('STEP UP' if lmode == 4 else ('LOW BARRIER' if lmode == 5 else 'IDLE'))))
         cv2.putText(
             frame_bgr, f'Vest: Shoulders={shldr_str} | Hips={hip_str}', (10, h - 10),
             cv2.FONT_HERSHEY_SIMPLEX, 0.48, (185, 210, 235), 1
